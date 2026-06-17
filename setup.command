@@ -63,11 +63,17 @@ abs_dir=$(realpath ${dir})
 config_name="config.json"
 # Hardcoded filename for configs
 config_file="${abs_dir}/${config_name}"
+# Hardcoded filename for the tracked config template
+config_example_name="config.example.json"
+# Full path to the tracked config template
+config_example_file="${abs_dir}/${config_example_name}"
+# True only when config.json is seeded from the template this run (fresh setup)
+config_bootstrapped=false
 
-# RE matching for Kandji API URL
-kandji_api_re='^[A-Za-z0-9]+\.api(\.eu)?\.kandji\.io$'
+# RE matching for Iru API URL
+iru_api_re='^[A-Za-z0-9]+\.api(\.eu)?\.(iru\.com|kandji\.io)$'
 # xdigit is an RE pattern match for valid hex chars
-kandji_token_re='[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}'
+iota_token_re='[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}'
 slack_webhook_re='https://hooks.slack.com/services/[[:alnum:]]{9,11}/[[:alnum:]]{11}/[[:alnum:]]{24}'
 
 # Get login keychain for user
@@ -97,6 +103,54 @@ function format_stdout() {
 }
 
 ##############################################
+# Creates config.json from the tracked template
+# when absent (fresh clone / first run)
+# Globals:
+#  config_file
+#  config_name
+#  config_example_file
+#  config_example_name
+# Outputs:
+#  Writes config.json; exits 1 if no template
+##############################################
+function bootstrap_config() {
+    [[ -f "${config_file}" ]] && return
+    if [[ ! -f "${config_example_file}" ]]; then
+        echo "$(date +'%r') : CRITICAL: ${config_name} missing and no ${config_example_name} to seed from!"
+        exit 1
+    fi
+    /bin/cp "${config_example_file}" "${config_file}"
+    config_bootstrapped=true
+    echo "$(date +'%r') : Created ${config_name} from ${config_example_name}"
+}
+
+##############################################
+# Idempotently renames a legacy top-level
+# `kandji` block to `iota`, preserving values
+# Runs only when `kandji` exists and `iota`
+# does not; never rewrites any value
+# Globals:
+#  config_file
+# Outputs:
+#  Rewrites config.json block key in place
+##############################################
+function migrate_legacy_config_block() {
+    # Already migrated; nothing to do (warn if a stale legacy block lingers alongside)
+    if plutil -extract iota json -o - "${config_file}" >/dev/null 2>&1; then
+        if plutil -extract kandji json -o - "${config_file}" >/dev/null 2>&1; then
+            echo "$(date +'%r') : WARNING: Found both 'iota' and legacy 'kandji' blocks; keeping 'iota'. The stale 'kandji' block can be removed manually."
+        fi
+        return
+    fi
+    # Extract legacy block; nothing to migrate if absent
+    local legacy_block
+    legacy_block=$(plutil -extract kandji json -o - "${config_file}" 2>/dev/null) || return
+    plutil -insert iota -json "${legacy_block}" -r "${config_file}"
+    plutil -remove kandji -r "${config_file}"
+    echo "$(date +'%r') : Migrated legacy 'kandji' config block to 'iota' (values preserved)"
+}
+
+##############################################
 # Reads in config.json and assigns values
 # to global vars; if any are undefined,
 # prompts user to populate interactively
@@ -104,8 +158,8 @@ function format_stdout() {
 # Globals:
 #  config_file
 # Assigns:
-#  kandji_api
-#  kandji_token_name
+#  iru_api
+#  iota_token_name
 #  env_store
 #  keychain_store
 #  slack_enabled
@@ -113,8 +167,8 @@ function format_stdout() {
 ##############################################
 function read_config() {
     # Read in configs and assign to vars
-    kandji_api=$(plutil -extract kandji.api_url raw -o - "${config_file}")
-    kandji_token_name=$(plutil -extract kandji.token_name raw -o - "${config_file}")
+    iru_api=$(plutil -extract iota.api_url raw -o - "${config_file}")
+    iota_token_name=$(plutil -extract iota.token_name raw -o - "${config_file}")
     # Ensure at least one enabled keystore val
     env_store=$(plutil -extract token_keystore.environment raw -o - "${config_file}")
     keychain_store=$(plutil -extract token_keystore.keychain raw -o - "${config_file}")
@@ -133,9 +187,9 @@ function read_config() {
 ##############################################
 function reset_values() {
     echo "\n$(date +'%r') : Running setup to reset existing values"
-    if ! ${reset_kandji_url}; then
-        reset_kandji_url=true
-        set_kandji_api_url
+    if ! ${reset_iru_url}; then
+        reset_iru_url=true
+        set_iru_api_url
     fi
     if ! ${reset_keystore}; then
         reset_keystore=true
@@ -143,13 +197,13 @@ function reset_values() {
     fi
     # Re-read config to update vars
     read_config
-    if [[ -n ${kandji_token_name} ]]; then
-        if ! ${reset_kandji_token}; then
-            token_type="Kandji"
+    if [[ -n ${iota_token_name} ]]; then
+        if ! ${reset_iota_token}; then
+            token_type="IOTA"
             prompt_store_secret
         fi
     else
-        echo "$(date +'%r') : Kandji token name not defined in config!"
+        echo "$(date +'%r') : IOTA token name not defined in config!"
         exit 1
     fi
 
@@ -169,8 +223,8 @@ function reset_values() {
 # If any are found to be invalid, prompts
 # user to populate interactively
 # Globals:
-#  kandji_api
-#  kandji_token_name
+#  iru_api
+#  iota_token_name
 #  env_store
 #  keychain_store
 #  slack_enabled
@@ -181,9 +235,16 @@ function reset_values() {
 ##############################################
 function prechecks() {
 
-    if [[ -z ${kandji_api} || $(grep "TENANT\.api" <<< ${kandji_api}) ]]; then
-        echo "\n$(date +'%r') : WARNING: A valid Kandji API URL is not set in ${config_name}"
-        set_kandji_api_url
+    # Flag when the URL is empty, still the template placeholder, or malformed. The placeholder
+    # is structurally valid (matches iru_api_re), so it needs its own check; the regex-nomatch
+    # clause catches anything else that doesn't fit the expected host format.
+    if [[ -z ${iru_api} || $(grep "TENANT\.api" <<< ${iru_api}) || ! $(grep -E "${iru_api_re}" <<< ${iru_api}) ]]; then
+        # A freshly seeded config legitimately holds the template placeholder, so only
+        # flag a missing/invalid URL on an existing config; new setups go straight to the prompt
+        if ! ${config_bootstrapped}; then
+            echo "\n$(date +'%r') : A valid Iru API URL is not set in ${config_name} (found '${iru_api:-<not set>}')"
+        fi
+        set_iru_api_url
         # Re-read config to update var
         read_config
         # Re-run prechecks to validate change
@@ -203,11 +264,11 @@ function prechecks() {
         return
     fi
 
-    if [[ -n ${kandji_token_name} ]]; then
-        token_type="Kandji"
+    if [[ -n ${iota_token_name} ]]; then
+        token_type="IOTA"
         prompt_store_secret
     else
-        echo "$(date +'%r') : Kandji token name not defined in config!"
+        echo "$(date +'%r') : IOTA token name not defined in config!"
         exit 1
     fi
 
@@ -224,8 +285,8 @@ function prechecks() {
     fi
 
     if /usr/local/bin/autopkg version >/dev/null 2>&1 && [[ $(uname) == "Darwin" ]]; then
-        if ! autopkg info io.kandji.kappa -q >/dev/null 2>&1; then
-            echo "$(date +'%r') : KAPPA not found in AutoPkg scope; adding now..."
+        if ! autopkg info com.iru.iota -q >/dev/null 2>&1; then
+            echo "$(date +'%r') : IOTA not found in AutoPkg scope; adding now..."
             defaults write com.github.autopkg RECIPE_SEARCH_DIRS -array-add "${abs_dir}"
         fi
     fi
@@ -266,7 +327,7 @@ function autopkg_dl_install() {
         fi
     fi
 
-    echo "$(date +'%r') : AutoPkg download complete — beginning install..."
+    echo "$(date +'%r') : AutoPkg download complete -- beginning install..."
     echo "$(date +'%r') : INFO: You may be sudo prompted to complete AutoPkg installation"
 
     # Install AutoPkg
@@ -298,10 +359,10 @@ function autopkg_dl_install() {
 ##############################################
 function assign_token_name() {
     case ${token_type} in
-        "Kandji")
-            token_name=${kandji_token_name}
-            secret_regex_pattern=${kandji_token_re}
-            reset_token="reset_kandji_token"
+        "IOTA")
+            token_name=${iota_token_name}
+            secret_regex_pattern=${iota_token_re}
+            reset_token="reset_iota_token"
             ;;
         "Slack")
             token_name=${slack_token_name}
@@ -309,26 +370,29 @@ function assign_token_name() {
             reset_token="reset_slack_token"
             ;;
         *)
-            echo "$(date +'%r') : CRITICAL: Token type must be one of either Kandji or Slack!"
+            echo "$(date +'%r') : CRITICAL: Token type must be one of either IOTA or Slack!"
             return 1
             ;;
     esac
 }
 
 ##############################################
-# Prompts interactively to set Kandji API URL
+# Prompts interactively to set Iru API URL
 # Once API URL is validated, writes to config
 # Globals:
-#  kandji_api_re
+#  iru_api_re
 #  config_file
 #  CONFIG_VALUE
 # Outputs:
 #  Writes input string to config.json
 ##############################################
-function set_kandji_api_url() {
-    value_regex_pattern=${kandji_api_re}
-    prompt_for_value "Kandji API URL" "INSTANCE.api(.eu).kandji.io"
-    plutil -replace kandji.api_url -string ${CONFIG_VALUE} -r "${config_file}"
+function set_iru_api_url() {
+    value_regex_pattern=${iru_api_re}
+    prompt_for_value "Iru API URL" "INSTANCE.api(.eu).iru.com or INSTANCE.api(.eu).kandji.io"
+    if grep -q "kandji\.io" <<< "${CONFIG_VALUE}"; then
+        echo "WARNING: 'kandji.io' is still accepted but will be removed in a future major version; prefer 'INSTANCE.api(.eu).iru.com'"
+    fi
+    plutil -replace iota.api_url -string ${CONFIG_VALUE} -r "${config_file}"
 }
 
 ##############################################
@@ -374,7 +438,7 @@ function prompt_for_value() {
 "
     # @formatter:on
     if [[ -n ${CONFIG_VALUE} ]]; then
-        if grep -q -w -E "${value_regex_pattern}" <<< "${CONFIG_VALUE}"; then
+        if grep -q -E "${value_regex_pattern}" <<< "${CONFIG_VALUE}"; then
             return 0
         else
             echo "\n$(date +'%r') : Provided value did not match expected sequence!"
@@ -434,7 +498,12 @@ function retrieve_token() {
         BEARER_TOKEN=${(P)token_name}
     fi
     if [[ -z ${BEARER_TOKEN} && ${keychain_store} == true ]]; then
-        BEARER_TOKEN=$(security find-generic-password -w -a "KAPPA" -s ${token_name})
+        # Read the IOTA account first, falling back to the legacy KAPPA account so tokens
+        # stored before the KAPPA IOTA rename keep working (remove fallback in a future major version)
+        BEARER_TOKEN=$(security find-generic-password -w -a "IOTA" -s ${token_name} 2>/dev/null)
+        if [[ -z ${BEARER_TOKEN} ]]; then
+            BEARER_TOKEN=$(security find-generic-password -w -a "KAPPA" -s ${token_name} 2>/dev/null)
+        fi
     fi
 }
 
@@ -501,9 +570,82 @@ function check_set_reset_var() {
     if ${(P)reset_token}; then
         return 0
     fi
-    # Have to eval here because reset_token could be Kandji or Slack
+    # Have to eval here because reset_token could be IOTA or Slack
     eval ${reset_token}=true
     return 1
+}
+
+##############################################
+# Prompts to remove the legacy "KAPPA" keychain
+# item for the current token; deletes it on Y.
+# Assumes the keychain is already unlocked.
+# Args:
+#   1: prompt text (the " (Y/N):" suffix is added)
+# Globals:
+#   token_name
+##############################################
+function remove_legacy_kappa_entry() {
+    local prompt_text="${1}"
+    echo
+    if read -q "?${prompt_text} (Y/N):"; then
+        if security delete-generic-password -a "KAPPA" -s ${token_name} >/dev/null 2>&1; then
+            echo "\n\n$(date +'%r') : Removed legacy 'KAPPA' keychain item"
+        else
+            echo "\n\n$(date +'%r') : WARNING: Failed to remove legacy 'KAPPA' keychain item; it will be re-offered on the next run"
+        fi
+    else
+        echo "\n\n$(date +'%r') : Left legacy 'KAPPA' keychain item in place"
+    fi
+}
+
+##############################################
+# Reconciles the legacy "KAPPA" keychain account
+# with "IOTA". No KAPPA entry: no-op. KAPPA but no
+# IOTA: copy KAPPA->IOTA, then prompt to remove
+# KAPPA. Both present: offer to remove the now-
+# redundant KAPPA. Re-offers removal each run until
+# the legacy entry is gone (net-new IOTA tokens are
+# handled downstream by check_store_keychain)
+# Globals:
+#   token_name
+#   token_type
+#   user_keychain_path
+##############################################
+function migrate_keychain_account() {
+    local legacy_secret prompt_text
+
+    # KAPPA not present, no-op return 0 (check_store_keychain handles a net-new IOTA token)
+    if ! security find-generic-password -a "KAPPA" -s ${token_name} >/dev/null 2>&1; then
+        return 0
+    fi
+    # Unlock once up front; the keychain stays unlocked for the add and/or delete below
+    echo "$(date +'%r') : Enter your password if prompted to unlock keychain"
+    if ! security unlock-keychain -u ${user_keychain_path}; then
+        echo "$(date +'%r') : ERROR: Unable to unlock keychain; exiting"
+        exit 1
+    fi
+    if security find-generic-password -a "IOTA" -s ${token_name} >/dev/null 2>&1; then
+        # IOTA already exists and is authoritative; we do not reconcile if KAPPA holds a
+        # different secret. Just offer to clear the redundant legacy entry.
+        prompt_text="An 'IOTA' token already exists; remove the legacy 'KAPPA' keychain item for ${token_type} token?"
+    else
+        echo "$(date +'%r') : Found legacy KAPPA keychain item."
+        # IOTA absent; copy the legacy secret forward, then offer to remove the legacy entry
+        if ! legacy_secret=$(security find-generic-password -w -a "KAPPA" -s ${token_name} 2>/dev/null); then
+            echo "$(date +'%r') : ERROR: Unable to read legacy 'KAPPA' secret; exiting"
+            exit 1
+        fi
+        echo "$(date +'%r') : Migrating ${token_type} token from legacy keychain item to 'IOTA'"
+        if ! security add-generic-password -U -a "IOTA" -s "${token_name}" -w "${legacy_secret}" -T "/usr/bin/security" -T "${ZSH_ARGZERO}" ${user_keychain_path}; then
+            echo "$(date +'%r') : ERROR: Failed to add 'IOTA' keychain item for ${token_type} token."
+            echo "$(date +'%r') : The legacy 'KAPPA' keychain item was left in place; no token was lost."
+            echo "$(date +'%r') : Re-run this script to retry the migration."
+            exit 1
+        fi
+        prompt_text="Remove legacy 'KAPPA' keychain item for ${token_type} token?"
+    fi
+    # Shared removal path for both states (keychain already unlocked at the top)
+    remove_legacy_kappa_entry "${prompt_text}"
 }
 
 ##############################################
@@ -522,8 +664,13 @@ function check_store_keychain() {
 
     # Validate expected secrets are stored if using keychain
     if [[ ${keychain_store} == true ]]; then
-        # Check if keychain value for name is undefined; also proceed is reset flag is set
-        if ! security find-generic-password -a "KAPPA" -s ${token_name} >/dev/null 2>&1 || (( ${opts[(I)(-r|--reset)]} )); then
+        # Migrate legacy KAPPA entry to IOTA before storage checks.
+        # Skip on --reset, which replaces the token outright.
+        if (( ! ${opts[(I)(-r|--reset)]} )); then
+            migrate_keychain_account
+        fi
+        # Check if keychain value for name is undefined; also proceed if reset flag is set
+        if ! security find-generic-password -a "IOTA" -s ${token_name} >/dev/null 2>&1 || (( ${opts[(I)(-r|--reset)]} )); then
             echo
             if (( ${opts[(I)(-r|--reset)]} )) && check_set_reset_var; then
                 return 0
@@ -536,8 +683,15 @@ function check_store_keychain() {
                     echo "$(date +'%r') : ERROR: Unable to unlock keychain; exiting"
                     exit 1
                 fi
-                security add-generic-password -U -a "KAPPA" -s "${token_name}" -w "${BEARER_TOKEN}" \
+                security add-generic-password -U -a "IOTA" -s "${token_name}" -w "${BEARER_TOKEN}" \
                     -T "/usr/bin/security" -T "${ZSH_ARGZERO}" ${user_keychain_path}
+                # Reset wrote a fresh IOTA token; offer to purge the now-stale legacy KAPPA
+                # secret (keychain already unlocked above). Prompts rather than deleting
+                # silently in case the item is referenced outside this tool. Migration is
+                # skipped on --reset, so KAPPA state is unknown here and must be probed.
+                if security find-generic-password -a "KAPPA" -s ${token_name} >/dev/null 2>&1; then
+                    remove_legacy_kappa_entry "Found legacy 'KAPPA' keychain item for ${token_type} token. Would you like to remove it?"
+                fi
                 check_store_keychain
             fi
         else
@@ -570,14 +724,14 @@ function prompt_store_secret() {
 ##############################################
 # Populates values for AutoPkg recipes,
 # custom apps, and Self Service categories
-# Calls Kandji API to get custom apps and
+# Calls Iru API to get custom apps and
 # Self Service categories; uses AutoPkg to
 # list recipes
 # Outputs:
 #  Writes to recipe_map_values.csv
 #  Opens recipe_map_values.csv in default CSV viewer
 # Globals:
-#  kandji_api
+#  iru_api
 #  api_token
 # Outputs:
 #  Writes recipe_map_values.csv to disk
@@ -588,17 +742,17 @@ function populate_values_for_map() {
     declare -a autopkg_recipes custom_apps ss_categories
 
     # Define API endpoints
-    custom_apps_api="${kandji_api}/api/v1/library/custom-apps"
-    self_service_api="${kandji_api}/api/v1/self-service/categories"
-    retrieve_token "${kandji_token_name}"
+    custom_apps_api="${iru_api}/api/v1/library/custom-apps"
+    self_service_api="${iru_api}/api/v1/self-service/categories"
+    retrieve_token "${iota_token_name}"
     if [[ -z ${BEARER_TOKEN} ]]; then
-        echo "$(date +'%r') : WARNING: Valid Kandji token not found!"
-        if read -q "?Provide Kandji token now for mapping? (Y/N):"; then
-            token_type="Kandji"
+        echo "$(date +'%r') : WARNING: Valid IOTA token not found!"
+        if read -q "?Provide IOTA token now for mapping? (Y/N):"; then
+            token_type="IOTA"
             assign_token_name
             prompt_for_secret
         else
-            echo "\n$(date +'%r') : CRITICAL: Kandji token not found in ENV or keychain!"
+            echo "\n$(date +'%r') : CRITICAL: IOTA token not found in ENV or keychain!"
             echo "$(date +'%r') : CRITICAL: Please provide a valid token when prompted\nAlternatively, run ./setup.command to populate your config"
             exit 1
         fi
@@ -606,7 +760,7 @@ function populate_values_for_map() {
     echo "$(date +'%r') : Populating available AutoPkg recipes, Custom Apps, and Self Service categories..."
     echo "$(date +'%r') : Once recipe_map_values.csv is written, it will open in your default CSV viewer"
     echo "$(date +'%r') : Fill out recipe_map.json using values from created CSV"
-    kandji_token=${BEARER_TOKEN}
+    iota_token=${BEARER_TOKEN}
 
     if ! /usr/local/bin/autopkg version >/dev/null 2>&1 && [[ $(uname) == "Darwin" ]]; then
         echo "$(date +'%r') : WARNING: No AutoPkg install found!"
@@ -619,8 +773,8 @@ function populate_values_for_map() {
     fi
 
     # Populate custom app and Self Service category arrays
-    custom_apps_out=$(curl -s -L -X GET -H 'Content-Type application/json' -H "Authorization: Bearer ${kandji_token}" "${custom_apps_api}")
-    ss_categories_out=$(curl -s -L -X GET -H 'Content-Type application/json' -H "Authorization: Bearer ${kandji_token}" "${self_service_api}")
+    custom_apps_out=$(curl -s -L -X GET -H 'Content-Type application/json' -H "Authorization: Bearer ${iota_token}" "${custom_apps_api}")
+    ss_categories_out=$(curl -s -L -X GET -H 'Content-Type application/json' -H "Authorization: Bearer ${iota_token}" "${self_service_api}")
     # Get counts of custom apps and Self Service categories for iteration
     custom_app_count=$(plutil -extract results raw -o - - <<< ${custom_apps_out})
     ss_category_count=$(plutil -convert raw -o - - <<< ${ss_categories_out})
@@ -669,8 +823,8 @@ function populate_values_for_map() {
 }
 
 ##############################################
-# Checks config; assigns name of Kandji token
-# and optional Slack token; if Kandji token
+# Checks config; assigns name of IOTA token
+# and optional Slack token; if IOTA token
 # undefined in config, returns 1 for err
 # Validates defined tokens are placed in
 # designated keystore(s) and if not found,
@@ -679,7 +833,7 @@ function populate_values_for_map() {
 #   config_file
 # Assigns:
 #   token_type
-#   kandji_token_name
+#   iota_token_name
 #   slack_token_name
 ##############################################
 # shellcheck disable=SC2120
@@ -690,36 +844,40 @@ function main() {
         exit 1
     fi
 
-    format_stdout "Kandji AutoPkg Processor Actions (KAPPA)"
+    format_stdout "Iru Orchestration Tool for AutoPkg (IOTA)"
     # Check opts array to ensure no arguments are passed in
     if [[ -z $(printf '%s\n' "${(@)opts}") ]]; then
         # No args is default program
-        format_stdout "KAPPA Initial Setup"
+        format_stdout "IOTA Initial Setup"
     fi
 
+    # Seed config.json from the template on first run, then migrate any
+    # legacy 'kandji' block to 'iota' before reading values
+    bootstrap_config
+    migrate_legacy_config_block
     # Read in config and assign values to vars
     read_config
     if (( ${opts[(I)(-m|--map)]} )); then
-        format_stdout "KAPPA Mapping Starting"
+        format_stdout "IOTA Mapping Starting"
         populate_values_for_map
-        format_stdout "KAPPA Mapping Complete"
+        format_stdout "IOTA Mapping Complete"
         exit 0
     fi
 
     if (( ${opts[(I)(-r|--reset)]} )); then
-        format_stdout "KAPPA Reset Starting"
-        reset_kandji_url=false
+        format_stdout "IOTA Reset Starting"
+        reset_iru_url=false
         reset_keystore=false
-        reset_kandji_token=false
+        reset_iota_token=false
         reset_slack_token=false
         reset_values
-        format_stdout "KAPPA Reset Complete"
+        format_stdout "IOTA Reset Complete"
         exit 0
     fi
 
     # If flag is set for config-only, don't offer to store secrets
     if (( ${opts[(I)(-c|--config)]} )); then
-        format_stdout "KAPPA Config Only"
+        format_stdout "IOTA Config Only"
         config_only=true
     else
         config_only=false
@@ -728,7 +886,7 @@ function main() {
     # Run prechecks to validate config file and on-disk
     prechecks
 
-    format_stdout "KAPPA Setup Complete"
+    format_stdout "IOTA Setup Complete"
 }
 
 ###############

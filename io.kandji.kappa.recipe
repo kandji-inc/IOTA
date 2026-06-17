@@ -3,8 +3,12 @@
 <plist version="1.0">
 <dict>
     <key>Description</key>
-    <string>Stub Recipe for KAPPA processor</string>
+    <string>Legacy alias stub for the IOTA processor (formerly KAPPA); retained so existing io.kandji.kappa overrides continue to resolve. Will be removed in a future major version.</string>
     <key>Identifier</key>
     <string>io.kandji.kappa</string>
+    <key>Input</key>
+    <dict/>
+    <key>Process</key>
+    <array/>
 </dict>
 </plist>
