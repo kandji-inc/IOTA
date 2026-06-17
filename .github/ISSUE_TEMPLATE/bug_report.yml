@@ -6,7 +6,7 @@ labels:
 body:
   - type: markdown
     attributes:
-      value: "## Report issues with Kandji's AutoPkg processor, KAPPA"
+      value: "## Report issues with Iru's AutoPkg processor, IOTA"
   - type: checkboxes
     id: nodupes
     attributes:
@@ -32,7 +32,7 @@ body:
       label: Reproduce
       description: Steps to reproduce the issue
       placeholder: |
-        autopkg run -vvv RECIPE.pkg --post io.kandji.kappa/KAPPA ...
+        autopkg run -vvv RECIPE.pkg --post com.iru.iota/IOTA ...
     validations:
       required: true
   - type: textarea
@@ -56,14 +56,14 @@ body:
             self.env = processor.process()
           File "/Library/AutoPkg/autopkglib/__init__.py", line 626, in process
             self.main()
-          File "~/Library/AutoPkg/RecipeRepos/com.github.kandji-inc.KAPPA/KAPPA.py", line 227, in main
+          File "~/Library/AutoPkg/RecipeRepos/com.github.kandji-inc.IOTA/IOTA.py", line 240, in main
             self.populate_from_config()
-          File "~/Library/AutoPkg/RecipeRepos/com.github.kandji-inc.KAPPA/helpers/configs.py", line 330, in populate_from_config
-            raise ProcessorError("ERROR: Kandji API URL is invalid! Run 'setup.command' and try again")
-        autopkglib.ProcessorError: ERROR: Kandji API URL is invalid! Run 'setup.command' and try again
+          File "~/Library/AutoPkg/RecipeRepos/com.github.kandji-inc.IOTA/helpers/configs.py", line 380, in populate_from_config
+            raise ProcessorError("ERROR: Iru API URL is invalid! Run 'setup.command' and try again")
+        autopkglib.ProcessorError: ERROR: Iru API URL is invalid! Run 'setup.command' and try again
           File "/Library/AutoPkg/autopkglib/__init__.py", line 840, in process
             self.env = processor.process()
-        ERROR: Kandji API URL is invalid! Run 'setup.command' and try again
+        ERROR: Iru API URL is invalid! Run 'setup.command' and try again
     validations:
       required: true
   - type: input

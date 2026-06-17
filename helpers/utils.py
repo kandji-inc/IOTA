@@ -30,24 +30,104 @@
 #######################
 
 import difflib
+import hashlib
 import json
 import os
 import plistlib
 import re
 import shlex
 import shutil
+import sys
 import tempfile
 import time
-import xml.etree.ElementTree as ETree
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from fileinput import FileInput
 from functools import reduce
 from pathlib import Path, PosixPath
 from subprocess import PIPE, STDOUT, run
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from autopkglib import Processor, ProcessorError
 from pip._vendor.packaging import version as packaging_version
+
+# Regex gauntlet that sanitizes a PKG filename down to its embedded version string.
+# Used only by pkg_name_to_version() for dynamic LI matching. Applied in order: strip
+# Iru's "_<8-char>" upload suffix, turn spaces into dots, drop everything that is not a
+# digit or dot, collapse repeated dots, then trim any leading/trailing dot. The upload
+# gate intentionally parses versions differently (split_pkg_name anchors the version to
+# the trailing token) so digits inside the name -- e.g. "Office365" -- never bleed in.
+_VERSION_SANITIZE = {r"_\w{8}(?=\.pkg)": "", r"[ ]": ".", "[^0-9\\.]": "", r"[.]{2,}": ".", r"^\.|\.$": ""}
+
+
+def strip_upload_suffix(file_key):
+    """Returns the PKG basename with Iru's random "_<8-char>" upload suffix removed.
+
+    Iru stores uploaded media under a key like
+    'tenants/.../custom_apps/Workbrew-0.2.2_95bbdb74.pkg'; this returns 'Workbrew-0.2.2.pkg'.
+    Safe on bare basenames and on keys that carry no suffix."""
+    return re.sub(r"_\w{8}(?=\.pkg)", "", os.path.basename(file_key or ""))
+
+
+def pkg_name_to_version(pkg_name):
+    """Sanitizes a PKG filename down to its embedded version string.
+
+    Returns "" when the name carries no version token (e.g. 'Workbrew.pkg'); callers
+    use that to refuse a version-less match."""
+    return reduce(
+        lambda parsed, match_replace: re.sub(*match_replace, parsed),
+        _VERSION_SANITIZE.items(),
+        pkg_name,
+    )
+
+
+# Matches "<name>-<version>.pkg" where <version> is the trailing numeric-dotted token.
+# The name is greedy so dashes within it are kept (e.g. "Visual-Studio-Code-1.2.3.pkg"),
+# and the version is anchored to the end so digits inside the name do not bleed into it
+# (e.g. "Office365-16.1.pkg" -> name "Office365", version "16.1").
+_PKG_NAME_VERSION = re.compile(r"^(?P<name>.+)-(?P<version>\d[\d.]*)\.pkg$")
+
+
+def split_pkg_name(pkg_name):
+    """Splits a '<name>-<version>.pkg' basename into (name, version).
+
+    Strips Iru's random "_<8-char>" upload suffix first. Returns (None, None) when the
+    name has no trailing numeric version token (e.g. 'Ghostty.pkg')."""
+    match = _PKG_NAME_VERSION.match(strip_upload_suffix(pkg_name))
+    if match is None:
+        return None, None
+    return match.group("name"), match.group("version")
+
+
+def existing_is_same_or_newer(local_name, existing_name):
+    """True when uploading local_name would be redundant or a downgrade.
+
+    Returns True only when both names are the same package (matching name part) and Iru's
+    existing_name carries an equal-or-newer version. Returns False -- meaning "upload" --
+    for a genuine upgrade, a different package name, a missing version token, or an
+    unparsable version, so the gate never skips on uncertainty."""
+    local_app, local_ver = split_pkg_name(local_name)
+    existing_app, existing_ver = split_pkg_name(existing_name)
+    if not (local_app and existing_app) or local_app != existing_app:
+        return False
+    try:
+        return packaging_version.parse(local_ver) <= packaging_version.parse(existing_ver)
+    except packaging_version.InvalidVersion:
+        return False
+
+
+def sha256_file(file_path):
+    """Returns the SHA256 hex digest of a file, read in 4k chunks to bound memory.
+
+    The upload gate's primary check: a vendor-signed PKG that AutoPkg downloads
+    but does not rebuild has stable bytes run-to-run, so its digest matches the value Iru
+    stored at upload time. (AutoPkg-rebuilt PKGs embed build timestamps in their xar wrapper,
+    so their digest drifts every run and the gate falls back to a name+version compare.)"""
+    sha256_hash = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(4096), b""):
+            sha256_hash.update(chunk)
+    return sha256_hash.hexdigest()
 
 
 class Utilities(Processor):
@@ -55,13 +135,16 @@ class Utilities(Processor):
     ######### PRIVATE FUNCTIONS #########
     #####################################
 
-    def _run_command(self, shell_exec):
-        """Runs a shell command and returns the response"""
+    def _run_command(self, shell_exec, quiet=False):
+        """Runs a shell command and returns the response
+        Set quiet=True to suppress the ERROR output on non-zero exit (e.g. expected
+        keychain-account misses during the IOTA KAPPA fallback lookup)"""
         raw_out = run(shlex.split(shell_exec), stdout=PIPE, stderr=STDOUT, shell=False, check=False)
         exit_code = raw_out.returncode
         decoded_out = raw_out.stdout.decode().strip()
         if exit_code > 0:
-            self.output(f"ERROR: '{shell_exec}' failed with exit code {exit_code} and output '{decoded_out}'")
+            if not quiet:
+                self.output(f"ERROR: '{shell_exec}' failed with exit code {exit_code} and output '{decoded_out}'")
             return False
         return decoded_out
 
@@ -69,7 +152,7 @@ class Utilities(Processor):
         """Parses provided URL, formats, and returns to ensure proper scheme for cURL"""
         parsed_url = urlsplit(url)
         if not parsed_url.scheme or parsed_url.scheme == "http":
-            netloc = parsed_url.netloc if parsed_url.netloc else parsed_url.path
+            netloc = parsed_url.netloc or parsed_url.path
             path = parsed_url.path if parsed_url.netloc else ""
             new_url = parsed_url._replace(scheme="https", netloc=netloc, path=path)
             return urlunsplit(new_url)
@@ -87,10 +170,14 @@ class Utilities(Processor):
         curl_prefix = f'curl -sw "\n%{{response_code}}" -L -X {method}'
         curl_headers = '-H "Content-Type application/json"'
         url = self._ensure_https(url)
-        # For Kandji client API interactions
-        if "kandji.io/api" in url.lower():
-            curl_headers = curl_headers + f' -H "Authorization: Bearer {self.kandji_token}"'
-            curl_prefix = curl_prefix + " --url-query source=KAPPA"
+        # Attach auth only for Iru API calls (kandji.io kept for configs predating
+        # api.iru.com). Match the parsed host + /api path so a URL that merely contains
+        # "iru.com/api" elsewhere (e.g. query/path) can't capture the bearer token.
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if host.endswith((".iru.com", ".kandji.io")) and parsed.path.startswith("/api"):
+            curl_headers = curl_headers + f' -H "Authorization: Bearer {self.iota_token}"'
+            curl_prefix = curl_prefix + " --url-query source=IOTA"
         curl_shell_exec = f"{curl_prefix} {curl_headers} {url} "
         curl_shell_exec = (
             curl_shell_exec + files
@@ -112,7 +199,7 @@ class Utilities(Processor):
             # No response, so assign json_body to received HTTP code
             case 1:
                 http_code = int(decoded_out)  # HTTP Response
-                json_body = {"HTTP Status Code", http_code}  # JSON body
+                json_body = {"HTTP Status Code": http_code}  # JSON body
             case _:
                 try:
                     http_code = "".join(line_broken_out[-1])
@@ -166,7 +253,9 @@ class Utilities(Processor):
                     self.output(
                         f"Assignment for 'action' must be one of [get|get_selfservice|presign|upload|create|update]; got '{action}'"
                     )
-                    raise ProcessorError(f"Assignment for 'action' must be one of [get|get_selfservice|presign|upload|create|update]; got '{action}'")
+                    raise ProcessorError(
+                        f"Assignment for 'action' must be one of [get|get_selfservice|presign|upload|create|update]; got '{action}'"
+                    )
             return True
         elif http_code == 503 and (action.lower() == "update" or "create"):
             self.output(f"WARNING: (HTTP {http_code}): {response.get('detail')}\nRetrying in five seconds...")
@@ -246,10 +335,30 @@ class Utilities(Processor):
         return token
 
     def _keychain_token_get(self, item_name):
-        """Retrieves and returns a secret stored at `item_name` from the keychain"""
-        shell_cmd = f"/usr/bin/security find-generic-password -w -s {item_name} -a 'KAPPA'"
-        decoded_out = self._run_command(shell_cmd)
-        return decoded_out if decoded_out is not False else None
+        """Retrieves and returns a secret stored at item_name from the keychain
+        Reads the IOTA keychain account first, then falls back to the legacy KAPPA
+        account so tokens stored before the KAPPA IOTA rename keep authenticating
+        (The KAPPA fallback will be removed in a future major version)"""
+        for account in ("IOTA", "KAPPA"):
+            shell_cmd = f"/usr/bin/security find-generic-password -w -s {item_name} -a '{account}'"
+            decoded_out = self._run_command(shell_cmd, quiet=True)
+            if decoded_out is not False:
+                if account == "KAPPA" and not getattr(self, "_kappa_fallback_warned", False):
+                    self._kappa_fallback_warned = True
+                    # Emit to stderr so the migrate-to-IOTA nudge is visible; the guard
+                    # keeps it to once per processor instance instead of every read
+                    print(
+                        "WARNING: Retrieved token from the legacy 'KAPPA' keychain account. "
+                        "Re-run setup.command to migrate it to 'IOTA'. The KAPPA fallback will "
+                        "be removed in a future major version.",
+                        file=sys.stderr,
+                    )
+                return decoded_out
+        self.output(
+            f"WARNING: No token found for '{item_name}' under 'IOTA' or 'KAPPA' keychain "
+            "accounts; run setup.command to store one"
+        )
+        return None
 
     def _retrieve_token(self, item_name):
         """Searches for by name and returns token for keystores toggled for use
@@ -363,10 +472,10 @@ class Utilities(Processor):
                 """Parses PKG ID and version from either Distribution
                 or PackageInfo XML file; returns tuple of ID and version"""
                 # Convert to str if PosixPath
-                if type(xml_file) == PosixPath:
+                if isinstance(xml_file, PosixPath):
                     xml_file = xml_file.as_posix()
                 with open(xml_file) as f:
-                    parsed_xml = ETree.parse(f)
+                    parsed_xml = ET.parse(f)
                 if "Distribution" in xml_file:
                     distro_pkg_info = parsed_xml.find("pkg-ref").attrib
                     pkg_id = distro_pkg_info.get("id")
@@ -387,7 +496,7 @@ class Utilities(Processor):
             if len(package_infos) > 1:
                 # If Distro file found, use first pkg-ref from Distro file as truth
                 if distro_files:
-                    distro_id, distro_vers = _parse_pkg_xml_id_name(distro_files[0])
+                    distro_id, _distro_vers = _parse_pkg_xml_id_name(distro_files[0])
                     # Match Distro ID to PackageInfo, assign vers, and return
                     for info in package_infos:
                         pkg_id, pkg_vers = _parse_pkg_xml_id_name(info)
@@ -462,7 +571,7 @@ class Utilities(Processor):
     ######################
 
     def _find_lib_item_match(self):
-        """Searches for custom app to update from existing items in Kandji library
+        """Searches for custom app to update from existing items in Iru library
         If none match, attempts to find custom app dynamically by PKG name similarity
         if more than one match found, collates metadata for matches and reports to Slack with error"""
         # Locate custom app by name
@@ -527,7 +636,7 @@ class Utilities(Processor):
             return False
 
     def _find_lib_item_dynamic(self, possible_apps={}):
-        """Uses SequenceMatcher to find most similarly named PKG in Kandji to the newly built PKG
+        """Uses SequenceMatcher to find most similarly named PKG in Iru to the newly built PKG
         Requires a minimum ratio of .8 suggesting high probability of match; takes matching PKGs
         and filters out any not matching the existing LI name (if provided); sorts by semantic version
         and if multiple matches found, iterates to find oldest Custom App entry and assigns as selection"""
@@ -537,7 +646,7 @@ class Utilities(Processor):
         ####################
         # Define a function to parse the datetime strings
         def parse_dt(dt_str):
-            """Parses datetime strings from Kandji API into datetime objects"""
+            """Parses datetime strings from Iru API into datetime objects"""
             try:
                 return datetime.strptime(dt_str, "%Y-%m-%dT%H:%M:%S.%fZ").astimezone()
             except ValueError:
@@ -551,16 +660,12 @@ class Utilities(Processor):
         similarity_scores = {}
 
         for pkg in all_pkg_names:
-            # re.sub to remove the _ + random UUID chars prepended to .pkg
-            similarity_scores[pkg] = difflib.SequenceMatcher(
-                None, re.sub(r"_\w{8}(?=.pkg)", "", pkg), self.pkg_name
-            ).ratio()
+            # Strip Iru's "_<8-char>" upload suffix before scoring similarity
+            similarity_scores[pkg] = difflib.SequenceMatcher(None, strip_upload_suffix(pkg), self.pkg_name).ratio()
 
         # Sort dict by similarity scores
         sorted_similar_pkgs = dict(sorted(similarity_scores.items(), key=lambda k: k[1], reverse=True))
 
-        # Gaudy gauntlet of regex formatting to sanitize the version
-        re_replacements = {r"_\w{8}(?=.pkg)": "", r"[ ]": ".", "[^0-9\\.]": "", r"[.]{2,}": ".", r"^\.|\.$": ""}
         # Setting limit to .85 is the sweet spot to account for variations in versions
         # Still high enough to exclude both version and name changes (reducing false positives)
         ratio_limit = 0.85
@@ -581,14 +686,7 @@ class Utilities(Processor):
             provided_app_name = "".join({possible.get("name") for possible in possible_apps})
 
         # Dict to hold PKG names and their sanitized vers strs for semantic parsing
-        pkgs_versions = {
-            maybepkg: reduce(
-                lambda parsed_vers, match_replace: re.sub(*match_replace, parsed_vers),
-                re_replacements.items(),
-                maybepkg,
-            )
-            for maybepkg in possible_pkgs
-        }
+        pkgs_versions = {maybepkg: pkg_name_to_version(maybepkg) for maybepkg in possible_pkgs}
 
         # Sort PKGs according to semantic versioning
         pkgs_versions_sorted = dict(

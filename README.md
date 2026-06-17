@@ -1,23 +1,27 @@
-# `K`andji `A`uto`P`kg `P`rocessor `A`ctions (`KAPPA`)
+# `I`ru `O`rchestration `T`ool for `A`utoPkg (`IOTA`)
 
-KAPPA is an AutoPkg Processor designed for programmatic management of Kandji Custom Apps
+IOTA is an AutoPkg Processor designed for programmatic management of Iru Custom Apps
 
 ## Table of Contents
 - [About](#about)
+- [Migrating from KAPPA](#migrating-from-kappa)
 - [Prerequisites](#prerequisites)
 - [Initial Setup](#initial-setup)
 - [Usage](#usage)
 - [Configuration Options](#configuration-options)
-  - [KAPPA Config](#kappa-config)
+  - [IOTA Config](#iota-config)
   - [In-Recipe](#in-recipe)
   - [Recipe Map](#recipe-map)
 - [Runtime Considerations](#runtime-considerations)
   - [Supported Custom Apps](#supported-custom-apps)
   - [Enforcements](#enforcements)
   - [Custom App Behavior](#custom-app-behavior)
+    - [New Custom Apps](#new-custom-apps)
+    - [Skipped Uploads](#skipped-uploads)
+    - [Dynamic Lookup](#dynamic-lookup)
 - [Technical Details](#technical-details)
   - [Secrets Management](#secrets-management)
-  - [Kandji Token Permissions](#kandji-token-permissions)
+  - [Iru Token Permissions](#iru-token-permissions)
   - [Slack Token Setup](#slack-token-setup)
   - [config.json](#configjson)
   - [AutoPkg Recipe Config](#autopkg-recipe-config)
@@ -26,36 +30,83 @@ KAPPA is an AutoPkg Processor designed for programmatic management of Kandji Cus
   - [Audit/Enforcement Examples](#audit-enforcement-examples)
 
 ## About
-An AutoPkg Processor designed for programmatic management of Kandji Custom Apps
+An AutoPkg Processor designed for programmatic management of Iru Custom Apps
 
-Configurable in a variety of ways, KAPPA can be used to create, update, and enforce Custom Apps in Kandji
+Configurable in a variety of ways, IOTA can be used to create, update, and enforce Custom Apps in Iru
 
 Fully open source, we welcome contributions and feedback to improve the tool!
 
+## Migrating from KAPPA
+
+IOTA is the new name for the processor formerly known as `K`andji `A`uto`P`kg `P`rocessor `A`ctions (`KAPPA`), renamed alongside Kandji's rebrand to Iru. Existing KAPPA setups will continue to work, but legacy support will be removed in a future major version.
+
+Migration steps:
+
+### 1. Upgrade your existing checkout
+
+Pull the renamed code first; everything below depends on it.
+
+`config.json` is now untracked (gitignored), so future updates never conflict with your settings. Because earlier versions *tracked* it, the first pull needs your copy moved aside so the commit to untrack applies cleanly. Your file keeps the name `config.json` -- this is a one-time move to unblock the pull:
+
+```sh
+mv config.json config.json.bak    # park your settings so the pull can stop tracking the old copy
+git pull                          # succeeds -- this update untracks config.json
+mv config.json.bak config.json    # restore; it's gitignored now, so future pulls leave it untouched
+```
+
+Your checkout's local directory keeps its original name (`~/Library/AutoPkg/RecipeRepos/com.github.kandji-inc.KAPPA`). GitHub redirects the repository rename automatically, so `git pull` keeps working and **no action is required**. If you'd prefer the local path to match the new name, copy your `config.json` somewhere safe, run `autopkg repo-delete com.github.kandji-inc.KAPPA`, then `autopkg repo-add kandji-inc/IOTA`, and restore your `config.json` into the new directory.
+
+### 2. Run `./setup.command`
+
+A single run performs both remaining migrations in place and is safe to re-run (idempotent):
+
+- **Config block** -- renames the legacy top-level `kandji` block in `config.json` to `iota`, **preserving all values**, including your defined `token_name`, so your stored token and environment variable keep working.
+- **Keychain entries** *(keychain keystore only)* -- tokens were stored under the `KAPPA` keychain account and are now read from `IOTA`. `setup.command` detects the legacy entry, copies the value to the `IOTA` account, and offers to remove the old one.
+
+Until the keychain is migrated, the runtime falls back to the legacy `KAPPA` account and warns:
+
+> WARNING: Retrieved token from the legacy 'KAPPA' keychain account. Re-run setup.command to migrate it to 'IOTA'. The KAPPA fallback will be removed in a future major version.
+
+> [!NOTE]
+> The API URL environment override is now `IRU_API_URL`; the legacy `KANDJI_API_URL` is still honored but emits a deprecation warning.
+
+### 3. Update your recipes/overrides
+
+This is the one step `setup.command` can't do for you. Replace the legacy processor identifier anywhere it appears in your workflows:
+
+| Where | Legacy | New |
+|-------|--------|-----|
+| Recipe/override XML | `<string>io.kandji.kappa/KAPPA</string>` | `<string>com.iru.iota/IOTA</string>` |
+| CLI/AutoPkgr postprocessor | `--post io.kandji.kappa/KAPPA` | `--post com.iru.iota/IOTA` |
+
+The legacy `io.kandji.kappa/KAPPA` identifier still resolves via an alias stub, but emits a deprecation warning on every run:
+
+> WARNING: The 'KAPPA' processor has been renamed to 'IOTA' (Iru Orchestration Tool for AutoPkg). Update recipes and overrides to use 'com.iru.iota/IOTA'; the 'io.kandji.kappa/KAPPA' alias is deprecated and will be removed in a future major version.
+
 ## Prerequisites
-Before running KAPPA, ensure you have the following:
+Before running IOTA, ensure you have the following:
 
 - An AutoPkg install (on-prem or CI/CD)
   - `setup.command` will prompt to download/install AutoPkg if not found
-- Kandji API token ([required permissions](#kandji-token-permissions))
+- Iru API token ([required permissions](#iru-token-permissions))
 - Slack webhook token (optional; [setup instructions](#slack-token-setup))
 
 ## Initial Setup
 
-1. Open Terminal and run `autopkg repo-add kandji-inc/KAPPA` to clone/add KAPPA to AutoPkg
-  * Alternatively, [click here](https://github.com/kandji-inc/KAPPA/releases/latest) to download the latest `.zip` release
-2. Within Terminal, run `autopkg repo-list` and open the local path for KAPPA in Finder (likely `~/Library/AutoPkg/RecipeRepos/com.github.kandji-inc.KAPPA`)
+1. Open Terminal and run `autopkg repo-add kandji-inc/IOTA` to clone/add IOTA to AutoPkg
+  * Alternatively, [click here](https://github.com/kandji-inc/IOTA/releases/latest) to download the latest `.zip` release
+2. Within Terminal, run `autopkg repo-list` and open the local path for IOTA in Finder (likely `~/Library/AutoPkg/RecipeRepos/com.github.kandji-inc.IOTA`)
   * Alternatively, double-click on the `.zip` downloaded above
 3. Double-click on `setup.command`, found in the folder opened above
    - Initial setup will interactively prompt for:
-     - **Kandji API URL** (`TENANT.api.[eu.]kandji.io`)
+     - **Iru API URL** (`TENANT.api.[eu.]iru.com`)
      - **Secrets keystore selection** (ENV and/or user's login keychain)
        - _If running AutoPkg/AutoPkgr on a dedicated Mac, select keychain_
-     - **Kandji bearer token**
+     - **Iru bearer token**
      - **Slack webhook token** (optional)
 
 > [!NOTE]
-> If running KAPPA in CI/CD, exit initial setup, and instead run `setup.command -c` to set required parameters in `config.json`
+> If running IOTA in CI/CD, exit initial setup, and instead run `setup.command -c` to set required parameters in `config.json`
 >
 > Capture modified `.json` files and deploy them during runtime to overwrite repo defaults
 
@@ -64,30 +115,30 @@ Before running KAPPA, ensure you have the following:
 
 ## Usage
 
-KAPPA runs after a PKG is built, either added in-line to an AutoPkg recipe/override:
+IOTA runs after a PKG is built, either added in-line to an AutoPkg recipe/override:
 
 ```xml
             <dict>
                 <key>Processor</key>
-                <string>io.kandji.kappa/KAPPA</string>
+                <string>com.iru.iota/IOTA</string>
             </dict>
 ```
 
-Or by specifying `io.kandji.kappa/KAPPA` as a postprocessor in a GUI tool like AutoPkgr or via command line:
+Or by specifying `com.iru.iota/IOTA` as a postprocessor in a GUI tool like AutoPkgr or via command line:
 
-`autopkg run RECIPE.pkg.recipe --post io.kandji.kappa/KAPPA`
+`autopkg run RECIPE.pkg.recipe --post com.iru.iota/IOTA`
 
-|<img src="https://github.com/kandji-inc/support/assets/27963671/71e53bbc-83c0-4c64-a05d-7a1be38721f9" width="600">|
+|<img src="https://github.com/user-attachments/assets/f8c250cb-ea4c-4987-84ad-0980718ca545" width="600">|
 |:-:|
-|KAPPA configured in AutoPkgr|
+|IOTA configured in AutoPkgr|
 
 ---
 
 ## Configuration Options
 
-KAPPA supports both in-recipe and centralized options for customizing your AutoPkg --> Kandji workflow
+IOTA supports both in-recipe and centralized options for customizing your AutoPkg --> Iru workflow
 
-### KAPPA Config
+### IOTA Config
 
 - `config.json` includes defaults if no per-recipe settings are found
   - Config can be modified as desired to set preferred defaults
@@ -97,7 +148,7 @@ KAPPA supports both in-recipe and centralized options for customizing your AutoP
 
 - Recipes/overrides may pass arguments to set/override the following:
   - Always create new Custom App
-  - Dry run of KAPPA (do not modify Kandji)
+  - Dry run of IOTA (do not modify Iru)
   - Custom app name
   - Custom app name (test)
   - Self Service category
@@ -111,7 +162,7 @@ KAPPA supports both in-recipe and centralized options for customizing your AutoP
 
 ### Recipe Map
 
-- A recipe map (`recipe_map.json`) can be defined to link AutoPkg recipes/overrides to Kandji Custom Apps
+- A recipe map (`recipe_map.json`) can be defined to link AutoPkg recipes/overrides to Iru Custom Apps
   - Key is recipe name
     - e.g. `APPNAME.pkg`, as shown when running `autopkg list-recipes`
   - Below values can be defined in map:
@@ -132,18 +183,18 @@ KAPPA supports both in-recipe and centralized options for customizing your AutoP
   - Ensure your AutoPkg recipes/overrides output a package (recipe name ends in `.pkg`)
 - Based on interest, new features may be considered and added over time
   - We would also welcome contributions!
-- `.pkg` uploads can be configured with any Kandji enforcement type (see below)
+- `.pkg` uploads can be configured with any Iru enforcement type (see below)
   - This includes installers whose payloads are app bundles (`.app`) or command line tools/binaries
     - Audit/enforcement criteria are determined from:
       - An app bundle's `Info.plist`
       - A binary's installer package metadata (must contain version)
 
 ### Enforcements
-- KAPPA supports three enforcement types (configurable in `config.json`), which sets enforcement type for new Custom Apps:
+- IOTA supports three enforcement types (configurable in `config.json`), which sets enforcement type for new Custom Apps:
   - `audit_enforce` (Default)
   - `install_once`
   - `self_service`
-- When updating _existing_ Custom Apps, KAPPA will respect the enforcement type already set in Kandji
+- When updating _existing_ Custom Apps, IOTA will respect the enforcement type already set in Iru
 - If method can't be read from `config.json`, enforcement defaults to `install_once`
 
 > [!NOTE]
@@ -156,9 +207,9 @@ KAPPA supports both in-recipe and centralized options for customizing your AutoP
 - Up to two Custom App names can be specified (in-recipe or map), one for production workflows (`prod_name`) and the other for testing (`test_name`)
   - Production defaults to **5 days** prior to enforcement, with testing set to **0 days** (immediate enforcement)
     - Days until enforcement values are configurable in `config.json`
-  - If `audit_enforce` is set but no values provided for `prod_name` or `test_name`, KAPPA still uses the prod delay set in `config.json`
-    - If delay values are removed from `config.json`, KAPPA will fall back to an enforcement delay of **3 days**
-- [See below](#audit-enforcement-examples) for Kandji audit/enforcement output examples
+  - If `audit_enforce` is set but no values provided for `prod_name` or `test_name`, IOTA still uses the prod delay set in `config.json`
+    - If delay values are removed from `config.json`, IOTA will fall back to an enforcement delay of **3 days**
+- [See below](#audit-enforcement-examples) for Iru audit/enforcement output examples
 - If enforcement is due, but the app in use by the user, the user will be prompted to close the app, else delay one hour
 ![Delay Available](https://github.com/kandji-inc/support/assets/27963671/c74148c5-5e8e-4673-a04e-e2ef480604f7)
 - Once the delay has lapsed, the user will again be prompted to quit, but with no delay option
@@ -176,39 +227,44 @@ KAPPA supports both in-recipe and centralized options for customizing your AutoP
   - Otherwise, falls back to `test_self_service_category` (Default: `Utilities`)
     - Default Self Service categories are configurable in `config.json`
 
-[See here](https://support.kandji.io/support/solutions/articles/72000558748-custom-apps-overview) for more information regarding Kandji Custom App enforcement
+[See here](https://docs.iru.com/en/endpoint/library/library-items-profiles/custom-apps-overview#custom-apps-overview) for more information regarding Iru Custom App enforcement
 
 ### Custom App Behavior
 
 #### New Custom Apps
 - If no value is provided for `custom_app.prod_name` in recipe/override XML, the naming convention will be taken from the `config.json` default
 
+#### Skipped Uploads
+- Before uploading, IOTA checks whether the built package already exists in Iru and skips redundant uploads:
+  - **By hash** -- if the downloaded package `sha256` matches the `sha256` in Iru, the upload is skipped (e.g. unchanged vendor-signed packages)
+  - **By name + version** -- if the hashes differ, IOTA falls back to comparing the package name and version (given standard formatting `NAME-VERSION.pkg`) against the Custom App in Iru. If the downloaded version is **less than or equal to** the version in Iru, the upload is skipped
+
 #### Dynamic Lookup
-- KAPPA supports dynamic lookup, used as a fallback if a definitive Custom App cannot be found by name
+- IOTA supports dynamic lookup, used as a fallback if a definitive Custom App cannot be found by name
   - Configurable in `config.json` under `zz_defaults.dynamic_lookup`
 - Lack of definitive Custom App includes both matching duplicates (by name) as well as when no matches are found
   - For duplicates by name, if dynamic lookup is disabled, duplicates are posted to Slack with metadata (creation date, etc.)
-  - For no matches by name, if dynamic lookup is disabled, KAPPA will create a new entry if so configured, otherwise exit
-- During dynamic lookup, KAPPA detects all existing Custom App PKGs and identify any that are similar by name to the newly built PKG
+  - For no matches by name, if dynamic lookup is disabled, IOTA will create a new entry if so configured, otherwise exit
+- During dynamic lookup, IOTA detects all existing Custom App PKGs and identifies any that are similar by name to the newly built PKG
   - Of those, the highest version(s) will be detected from the PKG name (given standard formatting NAME-VERSION.pkg)
   - If multiple highest versions are detected (compared via semantic version), the oldest Custom App by last modification is selected for update
 
 > [!CAUTION]
 > Dynamic lookup *will* replace a Custom App's previous package without confirmation!
 >
-> This may have unintended impact, so recommend first testing with dry run enabled (`-y`)
+> This may have unintended impact, so recommend first testing with a dry run (`dry_run` in-recipe or `zz_defaults.dry_run` in `config.json`)
 
 ## Technical Details
 
 ### Secrets Management
-- KAPPA supports two keystore options for storing tokens:
+- IOTA supports two keystore options for storing tokens:
   - `environment` variables (`ENV`)
     - During `setup.command`, secret storage in the user's dotfile is determined from the default shell; `UserShell` from `dscl`
     - For `zsh`, `.zshenv` is used; for `bash`, `.bash_profile`; otherwise, `.profile`
     - If setting `ENV` programmatically for runtime, ensure `ENV_KEYSTORE` is set to `true` to enable ENV keystore
   - macOS login keychain (for console user)
     - During `setup.command`, keychain source is determined from `/usr/bin/security login-keychain`
-    - Running either `setup.command` or `KAPPA` may prompt the user to unlock the keychain if locked before continuing
+    - Running either `setup.command` or `IOTA` may prompt the user to unlock the keychain if locked before continuing
 
 > [!CAUTION]
 > Recommended use of this tool is on a Privileged Access Workstation/Hardened Device, accessible only to authorized users
@@ -216,9 +272,9 @@ KAPPA supports both in-recipe and centralized options for customizing your AutoP
 > Storing secrets on-disk always poses some risk, so ensure proper security measures are in place
 
 
-### Kandji Token Permissions
+### Iru Token Permissions
 
-Configure your Kandji bearer token to include the following scope:
+Configure your Iru bearer token to include the following scope:
 
 - <ins>**Library**</ins>
   - `Create Custom App`
@@ -229,7 +285,7 @@ Configure your Kandji bearer token to include the following scope:
 - <ins>**Self Service**</ins>
   - `List Self Service Categories`
 
-Instructions for creating a Kandji API token [can be found here](https://support.kandji.io/support/solutions/articles/72000560412-kandji-api)
+Instructions for creating an Iru API token [can be found here](https://docs.iru.com/en/endpoint/api/iru-api-overview#iru-api-overview)
 
 ### Slack Token Setup
 
@@ -241,23 +297,25 @@ Instructions for creating a Kandji API token [can be found here](https://support
 #### Required Keys
 | Required Key          | Accepted Values            | Description                                                         | Default |
 |-----------------------|----------------------------|---------------------------------------------------------------------|-------|
-| `kandji.api_url`      | `TENANT.api.[eu.]kandji.io`   | Valid Kandji URL for API requests                                      |  |
-| `kandji.token_name`   | *Name of Kandji token in keystore* | Name of Kandji token stored in keystore                              |`KANDJI_TOKEN`|
+| `iota.api_url`        | `TENANT.api.[eu.]iru.com` or `TENANT.api.[eu.]kandji.io` | Iru API URL for API requests. Prefer `iru.com`; `kandji.io` is accepted but deprecated |  |
+| `iota.token_name`     | *Name of Iru token in keystore* | Name of Iru API token stored in keystore                             |`IOTA_TOKEN`|
 | `li_enforcement.type`    | `audit_enforce`\|`install_once`\|`self_service`| Default enforcement type if no override specified | `audit_enforce` |
 | `slack.enabled`        |`bool`<br />               | Toggle on/off Slack notifications for runtime | `true` |
 | `slack.webhook_name`        | *Name of Slack token in keystore* | Token name with value `hooks.slack.com/services` | `SLACK_TOKEN` |
 | `token_keystore`      | **`environment:`**`bool`<br />**`keychain:`**`bool` | Keystore source(s) to retrieve tokens | `false` <br /> `false` |
-| `use_recipe_map`      | `bool`                      | Use recipe --> Kandji mapping from `recipe_map.json`       | `false` |
+| `use_recipe_map`      | `bool`                      | Use recipe --> Iru mapping from `recipe_map.json`       | `false` |
 
 > [!TIP]
-> Set `ENV` values for `KANDJI_API_URL` (`str`) and `ENV_KEYSTORE` (`bool`) to override their settings in `config.json`
+> Set `ENV` values for `IRU_API_URL` (`str`) and `ENV_KEYSTORE` (`bool`) to override their settings in `config.json`
+>
+> The legacy `KANDJI_API_URL` is still honored but emits a deprecation warning; prefer `IRU_API_URL`
 
 #### Optional Keys
 | Optional Key          | Accepted Values            | Description                                                         | Default |
 |-----------------------|----------------------------|---------------------------------------------------------------------|---------|
 | `li_enforcement.delays`  | **`prod:`**`int`<br />**`test:`**`int` | Number of days before app/version enforcement occurs | `5`<br /> `0`
 | `zz_defaults.auto_create_app` | `bool`                      | If custom app cannot be found to update, create new         | `true`         |
-| `zz_defaults.dry_run` | `bool`                      | Does not modify any Kandji Custom Apps; shows instead what would have run | `false`         |
+| `zz_defaults.dry_run` | `bool`                      | Does not modify any Iru Custom Apps; shows instead what would have run | `false`         |
 | `zz_defaults.dynamic_lookup`| `bool`                   | If custom app cannot be found to update, dynamically search and select | `false` |
 | `zz_defaults.new_app_naming`      | `str`                       | Custom app naming convention if the name isn't otherwise specified   | `APPNAME (AutoPkg)` |
 | `zz_defaults.self_service_category`| `str`                      | Self Service Category for `prod_name` if not otherwise specified          | `Apps` |
@@ -266,9 +324,9 @@ Instructions for creating a Kandji API token [can be found here](https://support
 #### Example config.json
 ```json
 {
-  "kandji" : {
-    "api_url" : "TENANT.api.kandji.io",
-    "token_name" : "KANDJI_TOKEN"
+  "iota" : {
+    "api_url" : "TENANT.api.iru.com",
+    "token_name" : "IOTA_TOKEN"
   },
   "li_enforcement" : {
     "delays" : {
@@ -287,9 +345,9 @@ Instructions for creating a Kandji API token [can be found here](https://support
   },
   "use_recipe_map" : false,
   "zz_defaults" : {
-    "auto_create_new_app" : true,
+    "auto_create_app" : true,
     "dry_run" : false,
-    "dynamic_lookup_fallback" : false,
+    "dynamic_lookup" : false,
     "new_app_naming" : "APPNAME (AutoPkg)",
     "self_service_category" : "Apps",
     "test_self_service_category" : "Utilities"
@@ -319,7 +377,7 @@ Instructions for creating a Kandji API token [can be found here](https://support
 ```xml
             <dict>
                 <key>Processor</key>
-                <string>io.kandji.kappa/KAPPA</string>
+                <string>com.iru.iota/IOTA</string>
                 <key>Arguments</key>
                 <dict>
                     <key>create_new</key>
@@ -366,7 +424,7 @@ Instructions for creating a Kandji API token [can be found here](https://support
   },
   "Rectangle.pkg": {
     "prod_name": "Rectangle (Window Manager)",
-    "test_name": "Rectangle (Window Manager — Testing)"
+    "test_name": "Rectangle (Window Manager -- Testing)"
   },
   "Thunderbird.pkg": {
     "prod_name": "Thunderbird",
@@ -518,4 +576,3 @@ Last Audit - 04/15/2024 at 2:18:05 PM
 • User clicked Quit
 • Upgrading 'Google Drive.app' to version '90.0'...
 ```
-

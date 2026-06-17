@@ -31,6 +31,7 @@
 
 import json
 import os
+from urllib.parse import urlparse
 
 from autopkglib import Processor, ProcessorError
 
@@ -59,21 +60,21 @@ class Configurator(Processor):
                 return False
         return parsed_enforcer
 
-    def _read_config(self, kandji_conf):
+    def _read_config(self, conf_rel_path):
         """Read in configuration from defined conf path
         Building out full path to read and load as JSON data
         Return loaded JSON data once existence and validity are confirmed"""
         # Have to derive path this way in order to get the execution file origin
-        kandji_conf_path = os.path.join(self.parent_dir, kandji_conf)
-        if not os.path.exists(kandji_conf_path):
-            self.output(f"ERROR: KAPPA config not found at {kandji_conf_path}! Validate its existence and try again")
+        conf_path = os.path.join(self.parent_dir, conf_rel_path)
+        if not os.path.exists(conf_path):
+            self.output(f"ERROR: IOTA config not found at {conf_path}! Validate its existence and try again")
             return False
         try:
-            with open(kandji_conf_path) as f:
+            with open(conf_path) as f:
                 custom_config = json.loads(f.read())
         except ValueError as ve:
             self.output(
-                f"ERROR: Config at {kandji_conf_path} is not valid JSON!\n{ve} — validate file integrity for {kandji_conf} and try again"
+                f"ERROR: Config at {conf_path} is not valid JSON!\n{ve} -- validate file integrity for {conf_rel_path} and try again"
             )
             return False
         return custom_config
@@ -124,7 +125,7 @@ class Configurator(Processor):
         ############################
 
         self.app_names = {}
-        if self.kappa_config.get("use_recipe_map") is True:
+        if self.iota_config.get("use_recipe_map") is True:
             self.recipe_map = self._read_config(self.recipe_map_file)
             if self.recipe_map is False:
                 self.output("ERROR: Recipe map is enabled, but config is invalid!")
@@ -155,7 +156,7 @@ class Configurator(Processor):
     def _set_defaults_enforcements(self):
         """Reads JSON config and sets enforcement based on
         defined value, otherwise defaults to install once"""
-        if (default_vals := self.kappa_config.get("zz_defaults")) is not None:
+        if (default_vals := self.iota_config.get("zz_defaults")) is not None:
             self.default_auto_create = default_vals.get("auto_create_app")
             self.default_custom_name = default_vals.get("new_app_naming")
             self.default_dry_run = default_vals.get("dry_run")
@@ -163,7 +164,7 @@ class Configurator(Processor):
             self.default_ss_category = default_vals.get("self_service_category")
             self.test_default_ss_category = default_vals.get("test_self_service_category")
 
-        config_enforcement = self.kappa_config.get("li_enforcement")
+        config_enforcement = self.iota_config.get("li_enforcement")
         enforcement_type = self._parse_enforcement(config_enforcement.get("type"))
         # Per-recipe override takes precedence over global config (mirrors enforcement_delays behaviour)
         if self.recipe_enforcement_type:
@@ -176,7 +177,7 @@ class Configurator(Processor):
                 enforcement_type = recipe_enforcement_type
             else:
                 self.output(
-                    f"WARNING: Unrecognised recipe enforcement_type '{self.recipe_enforcement_type}' — "
+                    f"WARNING: Unrecognised recipe enforcement_type '{self.recipe_enforcement_type}' -- "
                     f"falling back to global config value"
                 )
         # Check if enforcement type specified, else default to once
@@ -184,9 +185,7 @@ class Configurator(Processor):
         self.custom_app_enforcement = (
             "no_enforcement"
             if (self.map_ss_category or self.recipe_ss_category or self.recipe_test_category) is not None
-            else enforcement_type
-            if enforcement_type
-            else "install_once"
+            else enforcement_type or "install_once"
         )
         # Assign enforcement delays for audits
         self.test_delay = self.prod_delay = None
@@ -228,9 +227,9 @@ class Configurator(Processor):
 
     def _populate_self_service(self):
         def get_self_service():
-            """Queries all Self Service categories from Kandji tenant; assigns GET URL to var for cURL execution
+            """Queries all Self Service categories from Iru tenant; assigns GET URL to var for cURL execution
             Runs command and validates output when returning self._validate_curl_response()"""
-            get_url = f"{self.kandji_api_prefix}/self-service/categories"
+            get_url = f"{self.iru_api_prefix}/self-service/categories"
             status_code, response = self._curl_cmd_exec(url=get_url)
             return self._validate_curl_response(status_code, response, "get_selfservice")
 
@@ -295,50 +294,102 @@ class Configurator(Processor):
 
         # Check Slack setting and get/assign webhook
         self.slack_token_name = (
-            self.kandji_slack_opts.get("webhook_name") if self.kandji_slack_opts.get("enabled") is True else None
+            self.iru_slack_opts.get("webhook_name") if self.iru_slack_opts.get("enabled") is True else None
         )
         self.slack_channel = self._retrieve_token(self.slack_token_name) if self.slack_token_name is not None else None
 
-    def _set_kandji_config(self):
-        """Validates provided Kandji API URL is valid for use
-        Assigns prefix used for API calls + bearer token"""
+    def _set_iru_config(self):
+        """Assigns tenant URL, prefix used for API calls + bearer token"""
 
-        # Overwrite Kandji API URL from ENV or keep as set in config
-        self.kandji_api_url = os.environ.get("KANDJI_API_URL", self.kandji_api_url)
-
-        # Check migration status using gateway endpoint (also validates tenant)
-        migration_check_url = self.kandji_api_url.replace(
-            "api.kandji.io",
-            "gateway.kandji.io/main-backend/app/v1/company/auth-migration-status"
-        )
-        status_code, response = self._curl_cmd_exec(url=migration_check_url)
-
-        # Validate tenant is valid
-        if "tenantNotFound" in response.values():
-            self.output(f"ERROR: Provided Kandji URL {self.kandji_api_url} appears invalid! Cannot upload...")
-            raise ProcessorError(f"ERROR: Provided Kandji URL {self.kandji_api_url} appears invalid! Cannot upload...")
-
-        # Assign tenant URL based on migration status
-        if response.get("auth_migration_status") in ("STARTED", "COMPLETED"):
-            self.tenant_url = self.kandji_api_url.replace(".api.kandji.io", ".iru.com")
-        else:
-            self.tenant_url = self.kandji_api_url.replace(".api.", ".")
-        # Assign API domain
-        self.kandji_api_prefix = os.path.join(self.kandji_api_url, "api", "v1")
-        # Define API endpoints
-        self.api_custom_apps_url = os.path.join(self.kandji_api_prefix, "library", "custom-apps")
-        self.api_upload_pkg_url = os.path.join(self.api_custom_apps_url, "upload")
-        self.api_self_service_url = os.path.join(self.kandji_api_prefix, "self-service", "categories")
-
-        # Grab auth token for Kandji API interactions
-        self.kandji_token = self._retrieve_token(self.kandji_token_name)
-        if self.kandji_token is None:
+        # Overwrite Iru API URL from ENV or keep as set in config.
+        # Prefer IRU_API_URL; honor legacy KANDJI_API_URL with a deprecation warning
+        iru_api_env = os.environ.get("IRU_API_URL")
+        if iru_api_env is None and (legacy_api_env := os.environ.get("KANDJI_API_URL")) is not None:
             self.output(
-                f"ERROR: Could not retrieve token value from key {self.kandji_token_name}! Run 'setup.command' and try again"
+                "WARNING: Found legacy KANDJI_API_URL env var -- update it to IRU_API_URL "
+                "(legacy name support will be removed in a future major version)"
             )
-            raise ProcessorError(
-                f"ERROR: Could not retrieve token value from key {self.kandji_token_name}! Run 'setup.command' and try again"
+            iru_api_env = legacy_api_env
+        self.iru_api_url = iru_api_env or self.iru_api_url
+
+        # Retrieve the auth token up front so it's available before the gateway/API calls below.
+        self.iota_token = self._retrieve_token(self.iota_token_name)
+        if self.iota_token is None:
+            msg = f"ERROR: Could not retrieve token value from key {self.iota_token_name}! Run 'setup.command' and try again"
+            self.output(msg)
+            raise ProcessorError(msg)
+
+        # Config may hold a bare hostname, so give urlparse a network location to extract from.
+        iru_host = (
+            urlparse(self.iru_api_url if "://" in self.iru_api_url else f"//{self.iru_api_url}").hostname or ""
+        ).lower()
+
+        if iru_host == "iru.com" or iru_host.endswith(".iru.com"):
+            # iru.com serves every tenant's console from TENANT.iru.com regardless of region,
+            # so drop the ".api" label *and* any ".eu" locale (no migration check needed).
+            self.tenant_url = self.iru_api_url.replace(".api.eu.", ".").replace(".api.", ".")
+        else:
+            # kandji.io stays valid even after a tenant migrates, so the console can live on
+            # either domain -- check migration status to point console/library links at the right
+            # one. The gateway check swaps ".api." -> ".gateway.", preserving locale so US and EU
+            # hit different hosts (TENANT.gateway.kandji.io vs TENANT.gateway.eu.kandji.io), and
+            # runs unauthenticated. Fails closed: an unreachable gateway reads as unmigrated,
+            # keeping the console on kandji.io.
+            migration_check_url = (
+                self.iru_api_url.replace(".api.", ".gateway.") + "/main-backend/app/v1/company/auth-migration-status"
             )
+            _status_code, response = self._curl_cmd_exec(url=migration_check_url)
+            # _curl_cmd_exec returns (False, False) on a cURL failure; coerce a non-dict body to
+            # an empty dict so the structured-field checks below can't raise. Track whether the
+            # gateway actually answered so the unmigrated branch can tell a genuine "unmigrated"
+            # result apart from one we simply couldn't determine.
+            migration_status_known = isinstance(response, dict)
+            if not migration_status_known:
+                response = {}
+            # Match the structured error code rather than a substring of stringified values;
+            # otherwise a proxy error page mentioning "tenantNotFound" would hard-exit the run.
+            if response.get("error") == "tenantNotFound" or response.get("code") == "tenantNotFound":
+                msg = f"ERROR: Provided Iru API URL '{self.iru_api_url}' appears invalid! Cannot upload..."
+                self.output(msg)
+                raise ProcessorError(msg)
+            if response.get("auth_migration_status") in ("STARTED", "COMPLETED"):
+                # Migrated: console moved to the region-agnostic iru.com host (collapses any ".eu"
+                # locale), and the tenant should move its API URL there too -- so nudge toward iru.com.
+                self.tenant_url = (
+                    self.iru_api_url.replace(".api.", ".")
+                    .replace(".eu.kandji.io", ".kandji.io")
+                    .replace(".kandji.io", ".iru.com")
+                )
+                self.output(
+                    f"WARNING: API URL '{self.iru_api_url}' uses the deprecated kandji.io. Switch "
+                    "'iota.api_url' to 'TENANT.api.iru.com' ('TENANT.api.eu.iru.com' for EU tenants) "
+                    "in config.json, or re-run 'setup.command --reset'. kandji.io support will be "
+                    "removed in a future major version."
+                )
+            else:
+                # Unmigrated OR undetermined: console stays on the region-specific kandji.io host,
+                # so keep any ".eu" locale and just drop ".api". Do NOT push iru.com -- switching the
+                # API URL now would break the console/Slack links. Flag the eventual removal only.
+                self.tenant_url = self.iru_api_url.replace(".api.", ".")
+                if migration_status_known:
+                    self.output(
+                        f"NOTE: API URL '{self.iru_api_url}' uses the kandji.io host, which is correct for "
+                        "this not-yet-migrated tenant. kandji.io support will be removed in a future major "
+                        "version; switch to 'TENANT.api.iru.com' once your tenant migrates to Iru."
+                    )
+                else:
+                    self.output(
+                        f"NOTE: Could not determine migration status for '{self.iru_api_url}' (gateway "
+                        "unreachable); defaulting console/library links to the kandji.io host. If this "
+                        "tenant has already migrated to Iru, those links may be stale, but should redirect "
+                        "to your Iru tenant."
+                    )
+        # Assign API domain
+        self.iru_api_prefix = os.path.join(self.iru_api_url, "api", "v1")
+        # Define API endpoints
+        self.api_custom_apps_url = os.path.join(self.iru_api_prefix, "library", "custom-apps")
+        self.api_upload_pkg_url = os.path.join(self.api_custom_apps_url, "upload")
+        self.api_self_service_url = os.path.join(self.iru_api_prefix, "self-service", "categories")
 
     ####################################
     ######### PUBLIC FUNCTIONS #########
@@ -366,25 +417,32 @@ class Configurator(Processor):
         self.pkg_name = os.path.basename(self.pkg_path)
 
         # Populate config
-        self.kappa_config = self._read_config(self.config_file)
-        if self.kappa_config is False:
+        self.iota_config = self._read_config(self.config_file)
+        if self.iota_config is False:
             raise ProcessorError("ERROR: Config is invalid! Confirm file integrity and try again")
         try:
-            kandji_conf = self.kappa_config["kandji"]
-            self.kandji_api_url = kandji_conf["api_url"]
-            self.kandji_token_name = kandji_conf["token_name"]
-            self.token_keystores = self.kappa_config["token_keystore"]
+            # Prefer the iota block; fall back to the legacy kandji block for un-migrated configs
+            if "iota" in self.iota_config:
+                iru_conf = self.iota_config["iota"]
+            elif "kandji" in self.iota_config:
+                iru_conf = self.iota_config["kandji"]
+                self.output("WARNING: Using legacy 'kandji' config block -- run 'setup.command' to migrate to 'iota'")
+            else:
+                raise KeyError("iota")  # caught below -> ProcessorError with existing message
+            self.iru_api_url = iru_conf["api_url"]
+            self.iota_token_name = iru_conf["token_name"]
+            self.token_keystores = self.iota_config["token_keystore"]
             # Overwrite keystore conf from ENV if set
             if "ENV_KEYSTORE" in os.environ:
                 self.token_keystores["environment"] = True
             # Sanity check values before continuing
-            if "TENANT" in self.kandji_api_url:
-                self.output("ERROR: Kandji API URL is invalid! Run 'setup.command' and try again")
-                raise ProcessorError("ERROR: Kandji API URL is invalid! Run 'setup.command' and try again")
+            if "TENANT" in self.iru_api_url:
+                self.output("ERROR: Iru API URL is invalid! Run 'setup.command' and try again")
+                raise ProcessorError("ERROR: Iru API URL is invalid! Run 'setup.command' and try again")
             if not any(self.token_keystores.values()):
                 self.output("ERROR: Token keystore is undefined! Run 'setup.command' and try again")
                 raise ProcessorError("ERROR: Token keystore is undefined! Run 'setup.command' and try again")
-            self.kandji_slack_opts = self.kappa_config["slack"]
+            self.iru_slack_opts = self.iota_config["slack"]
         except KeyError as err:
             self.output(f"ERROR: Required key(s) are undefined! {' '.join(err.args)}")
             raise ProcessorError(f"ERROR: Required key(s) are undefined! {' '.join(err.args)}")
@@ -394,5 +452,5 @@ class Configurator(Processor):
         self._set_defaults_enforcements()
         self._set_custom_name()
         self._set_slack_config()
-        self._set_kandji_config()
+        self._set_iru_config()
         self._populate_self_service()
