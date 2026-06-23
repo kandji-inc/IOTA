@@ -31,7 +31,7 @@ ENFORCEMENT_TIMESTAMP=$((${CREATION_TIMESTAMP}+(${DAYS_UNTIL_ENFORCEMENT}*24*60*
 # Enforcement due datetime
 ENFORCEMENT_DATETIME=$(date -r ${ENFORCEMENT_TIMESTAMP} +'%Y-%m-%d %H:%M:%S %Z')
 # Enforcement delay plist
-ENFORCEMENT_DELAY_PLIST="/Library/Preferences/io.kandji.enforcement.delay.plist"
+ENFORCEMENT_DELAY_PLIST="/Library/Preferences/com.iru.iota.enforcement.delay.plist"
 
 ##############################
 ########## FUNCTIONS #########

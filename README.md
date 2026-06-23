@@ -515,7 +515,7 @@ Last Audit - 04/15/2024 at 2:04:41 PM
 • Detected blocking process: 'Google Drive'
 • No enforcement delay found for Google Drive.app
 • User clicked Delay
-• Writing enforcement delay for Google Drive.app to /Library/Preferences/io.kandji.enforcement.delay.plist
+• Writing enforcement delay for Google Drive.app to /Library/Preferences/com.iru.iota.enforcement.delay.plist
 ```
 
 > #### App found, version enforcement due
