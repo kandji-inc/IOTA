@@ -1,0 +1,14 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: IOTA
+  description: 'Iru Orchestration Tool for AutoPkg (IOTA): AutoPkg Processor for programmatic management of Iru Custom Apps'
+  annotations:
+    github.com/project-slug: kandji-inc/IOTA
+  tags:
+    - python
+spec:
+  type: tool
+  lifecycle: production
+  owner: group:default/gh-team-systems-eng
+  system: endpoint-tooling
